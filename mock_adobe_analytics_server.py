@@ -1,16 +1,18 @@
+#!/usr/bin/env .venv/bin/python
 from __future__ import annotations
 
 import math
 import random
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from itertools import count
 from typing import Any
+from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-app = FastAPI(title="Adobe Analytics Mock Server", version="0.2.0")
+app = FastAPI(title="Adobe Analytics v2.0 Mock Server", version="0.1.0")
 
 
 # -----------------------------
@@ -32,8 +34,10 @@ MOCK_COMPANIES: dict[str, dict[str, Any]] = {
     }
 }
 
+DEFAULT_BEARER_TOKEN = "token-demo"
+
 MOCK_USERS = {
-    "token-demo": MockUser(
+    DEFAULT_BEARER_TOKEN: MockUser(
         id=42,
         login="mock.user",
         full_name="Mock User",
@@ -199,12 +203,12 @@ MOCK_SEGMENTS = [
     {
         "id": "s300000_00000000000001",
         "name": "All Visits",
-        "definition": "container::all",
+        "definition": "container::all"
     },
     {
         "id": "s300000_00000000000002",
         "name": "Mobile Traffic",
-        "definition": "deviceType == mobile",
+        "definition": "deviceType == mobile"
     },
 ]
 
@@ -212,12 +216,9 @@ MOCK_CALCULATED_METRICS = [
     {
         "id": "cm300000_00000001",
         "name": "Conversion Rate",
-        "formula": "orders / visits",
+        "formula": "orders / visits"
     }
 ]
-
-V1_REPORT_ID_COUNTER = count(start=700000001)
-V1_REPORT_JOBS: dict[int, dict[str, Any]] = {}
 
 
 # -----------------------------
@@ -260,27 +261,15 @@ class ReportRequest(BaseModel):
 # Helpers
 # -----------------------------
 
-def _validate_token(token: str | None) -> MockUser:
-    if not token:
-        raise HTTPException(status_code=401, detail="Missing access token")
+def validate_auth(authorization: str | None) -> MockUser:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer token")
+
+    token = authorization.removeprefix("Bearer ").strip()
     user = MOCK_USERS.get(token)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid access token")
     return user
-
-
-def validate_auth(authorization: str | None) -> MockUser:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing Bearer token")
-    token = authorization.removeprefix("Bearer ").strip()
-    return _validate_token(token)
-
-
-def validate_auth_compat(authorization: str | None, access_token: str | None) -> MockUser:
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.removeprefix("Bearer ").strip()
-        return _validate_token(token)
-    return _validate_token(access_token)
 
 
 def validate_company(company_id: str) -> dict[str, Any]:
@@ -296,6 +285,7 @@ def validate_rsid(company: dict[str, Any], rsid: str) -> None:
 
 
 def resolve_company_from_report_id(report_id: str) -> tuple[str, dict[str, Any]]:
+    # Compatibility helper for integrations that pass either globalCompanyId or an RSID as report_id.
     company = MOCK_COMPANIES.get(report_id)
     if company:
         return report_id, company
@@ -314,6 +304,7 @@ def resolve_company_and_rsid_from_path_or_query(
     report_suite_id: str | None = None,
     report_suite: str | None = None,
 ) -> tuple[str, dict[str, Any], str]:
+    # Accept common client param names for the same concept.
     requested_rsid = rsid or rsids or report_suite_id or report_suite
 
     try:
@@ -327,6 +318,7 @@ def resolve_company_and_rsid_from_path_or_query(
         if exc.status_code != 404:
             raise
 
+    # If path value is not a company, allow RSID-style report id in path.
     resolved_company_id, company = resolve_company_from_report_id(company_or_report_id)
     resolved_rsid = requested_rsid or (
         company_or_report_id if company_or_report_id in company["rsids"] else None
@@ -426,115 +418,51 @@ def build_report_response(
     }
 
 
-def _v1_to_v2_dimension(element_id: str | None) -> str:
-    mapping = {
-        "page": "variables/page",
-        "day": "variables/daterangeday",
-        "evar1": "variables/evar1",
-        "evar2": "variables/evar2",
-    }
-    if not element_id:
-        return "variables/page"
-    return mapping.get(element_id, element_id if element_id.startswith("variables/") else f"variables/{element_id}")
-
-
-def _v1_to_v2_metric(metric_id: str | None) -> str:
-    if not metric_id:
-        return "metrics/pageviews"
-    if metric_id.startswith("metrics/"):
-        return metric_id
-    return f"metrics/{metric_id}"
-
-
-def build_v1_report_payload(report_description: dict[str, Any]) -> dict[str, Any]:
-    rsid = report_description.get("reportSuiteID") or report_description.get("rsid") or "demo_rsid"
-    _, _, resolved_rsid = resolve_company_and_rsid_from_path_or_query("demo-global-co", rsid=rsid)
-
-    elements = report_description.get("elements") or [{"id": "page"}]
-    element_id = (elements[0] or {}).get("id", "page") if isinstance(elements, list) else "page"
-    dimension = _v1_to_v2_dimension(element_id)
-
-    metrics_input = report_description.get("metrics") or [{"id": "pageviews"}]
-    metric_ids = [_v1_to_v2_metric(metric.get("id")) for metric in metrics_input if isinstance(metric, dict)]
-    if not metric_ids:
-        metric_ids = ["metrics/pageviews"]
-
-    page = int(report_description.get("page", 0) or 0)
-    limit = int(report_description.get("top", 50) or 50)
-    rows, total_elements = generate_report_rows(
-        rsid=resolved_rsid,
-        dimension=dimension,
-        metric_ids=metric_ids,
-        page=page,
-        limit=limit,
-        total_elements=200,
-    )
-
-    data = [{"name": row["value"], "counts": [str(int(v)) for v in row["data"]]} for row in rows]
-    totals = [str(sum(int(r["counts"][idx]) for r in data)) for idx, _ in enumerate(metric_ids)]
-
-    return {
-        "report": {
-            "type": report_description.get("reportType", "ranked"),
-            "reportSuite": {"id": resolved_rsid},
-            "period": report_description.get("date")
-            or f"{report_description.get('dateFrom', '2026-01-01')} to {report_description.get('dateTo', '2026-01-31')}",
-            "elements": [{"id": element_id, "name": element_id.replace("_", " ").title()}],
-            "metrics": [{"id": m.removeprefix("metrics/")} for m in metric_ids],
-            "totals": totals,
-            "data": data,
-            "page": page,
-            "totalPages": math.ceil(total_elements / limit) if limit > 0 else 1,
-        }
-    }
-
-
-def _parse_v1_embedded_json(value: Any) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        import json
-
-        return json.loads(value)
-    return {}
-
-
-async def _extract_v1_payload(request: Request) -> dict[str, Any]:
-    payload: dict[str, Any] = {}
-
-    if request.method == "POST":
-        content_type = (request.headers.get("content-type") or "").lower()
-        if "application/json" in content_type:
-            try:
-                parsed = await request.json()
-                if isinstance(parsed, dict):
-                    payload.update(parsed)
-            except Exception:
-                pass
-        else:
-            form = await request.form()
-            payload.update(dict(form))
-
-    for key, value in request.query_params.items():
-        payload.setdefault(key, value)
-    return payload
-
-
 # -----------------------------
 # Endpoints
 # -----------------------------
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "service": "adobe-analytics-mock", "apis": "v2.0,v1.4"}
+    return {"status": "ok", "service": "adobe-analytics-v2-mock"}
 
 
-@app.api_route("/ims/token/v3", methods=["GET", "POST"])
-def ims_token_v3() -> dict[str, Any]:
+@app.post("/ims/token/v3")
+async def ims_token_v3(request: Request) -> dict[str, Any]:
+    """
+    Minimal IMS OAuth token endpoint for local integrations.
+    Accepts either application/json or form-encoded bodies and always returns
+    a stable bearer token recognized by this mock server.
+    """
+    content_type = request.headers.get("content-type", "")
+    payload: dict[str, Any] = {}
+
+    body = await request.body()
+    if "application/json" in content_type:
+        try:
+            maybe_payload = json.loads(body.decode("utf-8") if body else "{}")
+            if isinstance(maybe_payload, dict):
+                payload = maybe_payload
+        except Exception:
+            payload = {}
+    elif "application/x-www-form-urlencoded" in content_type or not content_type:
+        decoded = body.decode("utf-8") if body else ""
+        payload = dict(parse_qsl(decoded, keep_blank_values=True))
+    elif "multipart/form-data" in content_type:
+        raise HTTPException(
+            status_code=400,
+            detail="multipart/form-data is not supported by this mock; use x-www-form-urlencoded or application/json",
+        )
+
+    # Optional guardrail for integrations expecting OAuth semantics.
+    grant_type = str(payload.get("grant_type", "")).strip()
+    if grant_type and grant_type not in {"client_credentials", "urn:ietf:params:oauth:grant-type:jwt-bearer"}:
+        raise HTTPException(status_code=400, detail=f"Unsupported grant_type: {grant_type}")
+
     return {
-        "access_token": "token-demo",
+        "access_token": DEFAULT_BEARER_TOKEN,
         "token_type": "bearer",
-        "expires_in": 86399,
+        "expires_in": 86400,
     }
 
 
@@ -577,6 +505,7 @@ def users_me(global_company_id: str, authorization: str | None = Header(default=
 def list_report_suites(global_company_id: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     validate_auth(authorization)
     company = validate_company(global_company_id)
+
     content = [{"name": rsid, "rsid": rsid, "parentRsid": None} for rsid in company["rsids"]]
     return {"totalElements": len(content), "numberOfElements": len(content), "content": content}
 
@@ -656,6 +585,7 @@ def list_metrics(
 
 @app.get("/api/{global_company_id}/segments")
 def list_segments(global_company_id: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    print("ALX:01")
     validate_auth(authorization)
     validate_company(global_company_id)
     return {
@@ -683,7 +613,10 @@ def run_report(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     validate_auth(authorization)
-    _, _, resolved_rsid = resolve_company_and_rsid_from_path_or_query(global_company_id, rsid=body.rsid)
+    _, _, resolved_rsid = resolve_company_and_rsid_from_path_or_query(
+        global_company_id,
+        rsid=body.rsid,
+    )
 
     metric_ids, column_ids = parse_metric_columns(body.metricContainer.metrics)
     rows, total_elements = generate_report_rows(
@@ -714,7 +647,10 @@ def get_report(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     validate_auth(authorization)
-    _, _, resolved_rsid = resolve_company_and_rsid_from_path_or_query(global_company_id, rsid=rsid)
+    _, _, resolved_rsid = resolve_company_and_rsid_from_path_or_query(
+        global_company_id,
+        rsid=rsid,
+    )
 
     metric_ids = [m.strip() for m in metrics.split(",") if m.strip()]
     if not metric_ids:
@@ -767,78 +703,7 @@ def top_items(
     }
 
 
-# -----------------------------
-# Adobe Analytics v1.4 compatibility
-# -----------------------------
-
-@app.api_route("/admin/1.4/rest", methods=["GET", "POST"])
-async def v14_rest(
-    request: Request,
-    method: str,
-    access_token: str | None = None,
-    authorization: str | None = Header(default=None),
-) -> dict[str, Any]:
-    validate_auth_compat(authorization, access_token)
-    payload = await _extract_v1_payload(request)
-
-    method_name = method.strip()
-
-    if method_name == "Company.GetReportSuites":
-        company = validate_company("demo-global-co")
-        suites = [
-            {
-                "rsid": rsid,
-                "site_title": f"Mock Suite {idx + 1}",
-                "site_title_v14": f"Mock Suite {idx + 1}",
-            }
-            for idx, rsid in enumerate(company["rsids"])
-        ]
-        return {"report_suites": suites}
-
-    if method_name == "Report.Queue":
-        report_description = _parse_v1_embedded_json(payload.get("reportDescription"))
-        if not report_description:
-            report_description = _parse_v1_embedded_json(payload)
-
-        report_id = next(V1_REPORT_ID_COUNTER)
-        V1_REPORT_JOBS[report_id] = {
-            "status": "done",
-            "description": report_description,
-            "createdAt": datetime.now(UTC).isoformat(),
-        }
-        return {"reportID": report_id}
-
-    if method_name == "Report.GetStatus":
-        report_id_raw = payload.get("reportID") or payload.get("reportId")
-        if report_id_raw is None:
-            raise HTTPException(status_code=400, detail="Missing reportID")
-
-        report_id = int(report_id_raw)
-        job = V1_REPORT_JOBS.get(report_id)
-        if not job:
-            raise HTTPException(status_code=404, detail=f"Unknown reportID: {report_id}")
-
-        return {
-            "reportID": report_id,
-            "status": job["status"],
-        }
-
-    if method_name == "Report.Get":
-        report_id_raw = payload.get("reportID") or payload.get("reportId")
-        if report_id_raw is None:
-            raise HTTPException(status_code=400, detail="Missing reportID")
-
-        report_id = int(report_id_raw)
-        job = V1_REPORT_JOBS.get(report_id)
-        if not job:
-            raise HTTPException(status_code=404, detail=f"Unknown reportID: {report_id}")
-
-        return build_v1_report_payload(job["description"])
-
-    raise HTTPException(status_code=400, detail=f"Unsupported v1.4 method: {method_name}")
-
-
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("mock_adobe_analytics_server:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("mock_adobe_analytics_server:app", host="0.0.0.0", port=3001, reload=True)
